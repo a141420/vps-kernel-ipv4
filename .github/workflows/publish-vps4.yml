@@ -1,0 +1,85 @@
+name: Publish VPS4
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Publish the existing tested package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v6.12.123-vps4.1
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "a141420/vps-kernel-ipv4"
+          test "$GITHUB_REF" = refs/heads/main
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17960303964/zip" > kernel.zip
+          echo '48b208ed921fda8ee71d05c9e3d5ab69f0255c825277c673ba7f45dd7239f3cc  kernel.zip' | sha256sum -c -
+          unzip -q kernel.zip
+          mv linux-image-6.12.123-vps4-kvm_6.12.123-1+vps4.1.1_amd64.deb vps4-amd64.deb
+          mv linux-headers-6.12.123-vps4-kvm_6.12.123-1+vps4.1.1_amd64.deb vps4-headers-amd64.deb
+          cat > install.sh <<'INSTALL'
+          #!/usr/bin/env bash
+          # Debian 13 amd64, BIOS GRUB, VirtIO disk and network, ext4.
+          set -euo pipefail
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          fail() { echo "停止安装，$*" >&2; exit 1; }
+          install_vps4() {
+            local k=6.12.123-vps4-kvm url='__BASE__/vps4-amd64.deb' cfg=/boot/grub/grub.cfg
+            [ "$EUID" = 0 ] || fail "请用 root 执行"
+            . /etc/os-release
+            [[ "$ID" = debian && "$VERSION_ID" = 13 && "$(dpkg --print-architecture)" = amd64 ]] || fail "仅适用于 Debian 13 amd64"
+            if [[ "$(uname -r)" = "$k" ]]; then echo "当前已运行 $k"; return; fi
+            [[ ! -d /sys/firmware/efi && -s "$cfg" ]] || fail "需要 BIOS + GRUB"
+            [[ "$(findmnt -nr -o FSTYPE /)" = ext4 && "$(findmnt -nr -o SOURCE /)" = /dev/vd* ]] || fail "需要 VirtIO 磁盘上的 EXT4 根分区"
+            local nic
+            nic=$(ip -4 route show default | awk '{for(i=1;i<NF;i++)if($i=="dev"){print $(i+1);exit}}')
+            [[ -n "$nic" && "$(readlink -f "/sys/class/net/$nic/device/driver")" = */virtio_net ]] || fail "需要 VirtIO 网卡和 IPv4 默认路由"
+            command -v update-initramfs >/dev/null && command -v update-grub >/dev/null || fail "需要 initramfs-tools 和 GRUB"
+            work=$(mktemp -d)
+            trap 'rm -f -- "$work/image.deb"; rmdir -- "$work" 2>/dev/null || true' EXIT
+            echo "正在下载 $k"
+            curl -4fL --retry 3 --connect-timeout 15 -o "$work/image.deb" "$url"
+            echo "__SHA__  $work/image.deb" | sha256sum -c --quiet - || fail "下载不完整，请重试"
+            dpkg -i "$work/image.deb"
+            if [[ ! -s /boot/initrd.img-$k ]]; then update-initramfs -c -k "$k"; fi
+            [[ -s /boot/vmlinuz-$k && -s /boot/initrd.img-$k ]] || fail "启动文件不完整，请不要重启"
+            update-grub
+            local sub entry
+            entry=$(awk -F"'" -v p="gnulinux-$k-advanced-" '/^[[:space:]]*menuentry /{for(i=1;i<=NF;i++)if(index($i,p)==1){print $i;exit}}' "$cfg")
+            sub=$(awk -F"'" '/^submenu /{for(i=1;i<=NF;i++)if(index($i,"gnulinux-advanced-")==1){print $i;exit}}' "$cfg")
+            [[ "$entry" =~ ^gnulinux-[A-Za-z0-9._+-]+$ ]] || fail "未找到新内核启动项，请不要重启"
+            if [[ -n "$sub" ]]; then
+              [[ "$sub" =~ ^gnulinux-advanced-[A-Za-z0-9._+-]+$ ]] || fail "无法识别 GRUB 子菜单"
+              entry="$sub>$entry"
+            fi
+            mkdir -p /etc/default/grub.d
+            printf 'GRUB_DEFAULT="%s"\n' "$entry" > /etc/default/grub.d/zz-vps4.cfg
+            update-grub
+            echo "已安装 $k 并设为默认。官方内核已保留。手动执行 reboot 后生效。"
+          }
+          install_vps4
+          INSTALL
+          hash=$(sha256sum vps4-amd64.deb | cut -d' ' -f1)
+          sed -i "s|__BASE__|https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG|g; s|__SHA__|$hash|g" install.sh
+          cat > notes.md <<'NOTES'
+          Debian 13 amd64 · BIOS/GRUB · KVM · VirtIO block and network · ext4
+
+          Linux 6.12.123-vps4-kvm · IPv4 only · built-in BBR and FQ · TUN and WireGuard.
+          Installs the image and selects it in GRUB. No disk wipe or automatic reboot. Headers are optional.
+
+          ```bash
+          curl -4fsSL --retry 3 https://github.com/a141420/vps-kernel-ipv4/releases/download/v6.12.123-vps4.1/install.sh | bash
+          ```
+
+          [Build and boot log](https://github.com/a141420/vps-kernel-ipv4/actions/runs/52070887246) · [Unmodified Linux source](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz) · [Build recipe](https://github.com/a141420/vps-kernel-ipv4/blob/a777d318d422a6a0486813b076abfc928b717573/.github/workflows/vps4.yml). Linux is distributed under GPL-2.0-only with the Linux syscall exception.
+          NOTES
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title 'Linux 6.12.123 VPS4 · KVM amd64 · IPv4 + BBR + FQ' --notes-file notes.md \
+            install.sh vps4-amd64.deb vps4-headers-amd64.deb config-6.12.123-vps4-kvm vps4_defconfig
