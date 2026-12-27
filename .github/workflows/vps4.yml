@@ -1,0 +1,277 @@
+name: KVM IPv4 kernel
+run-name: Linux 6.12.123 / KVM amd64 / build and boot test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vps4-kvm
+  cancel-in-progress: false
+
+# Derived from httSlayQueen/vps-kernel, Debian_kernel_v6.12.yml.
+# Only this KVM profile is supported. No deployment or VPS secrets.
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 155
+    env:
+      VER: '6.12.123'
+      TARSHA: 392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5
+      UPSTREAM: a4ff38053d0a6d44265a46b7e75b6f6951af6539
+      PROFILESHA: 39fdc563acdeb013bfc4d1f19f75aec5f29d7a0b053d9cc22e836b61aab4d003
+      LOCALVERSION: -vps4-kvm
+      KBUILD_BUILD_USER: vps4
+      KBUILD_BUILD_HOST: kvm
+      KBUILD_BUILD_TIMESTAMP: '2026-12-19 00:00:00 UTC'
+      LC_ALL: C
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Dependencies and verified inputs
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential gcc-x86-64-linux-gnu libelf-dev libssl-dev bc flex bison dwarves cpio kmod rsync xz-utils zstd libncurses-dev debhelper dpkg-dev fakeroot qemu-system-x86 e2fsprogs iproute2 busybox-static
+          mkdir -p results
+          curl -fLsS --retry 4 -o linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$VER.tar.xz"
+          curl -fLsS --retry 4 -o upstream.sh "https://raw.githubusercontent.com/httSlayQueen/vps-kernel/$UPSTREAM/kernel-config-common.sh"
+          printf '%s  %s\n' "$TARSHA" linux.tar.xz "$PROFILESHA" upstream.sh > results/input.sha256
+          sha256sum -c results/input.sha256
+          tar -xJf linux.tar.xz
+          ln -s "linux-$VER" src
+          printf 'Linux %s%s\nupstream %s\nworkflow %s\n' "$VER" "$LOCALVERSION" "$UPSTREAM" "$GITHUB_SHA" > results/build.txt
+          gcc --version | head -1 >> results/build.txt
+          df -h .
+
+      - name: Adapt the upstream cloud profile to a small KVM guest
+        run: |
+          set -euo pipefail
+          cd src
+          make x86_64_defconfig
+          bash ../upstream.sh apply x86_64
+          # Never keep a fall-back IPv6 module. Drop host-only and unrelated devices.
+          off='IPV6 NF_TABLES_INET IP6_NF_IPTABLES MPTCP IP_VS NET_VRF OPENVSWITCH L2TP
+          BONDING VETH VXLAN BRIDGE MACVLAN IPVLAN TEAM VLAN_8021Q MACSEC NET_SWITCHDEV
+          SUNRPC NFS_FS NFSD CIFS SMB_SERVER NETWORK_FILESYSTEMS CEPH_FS 9P_FS NET_9P
+          IP_DCCP IP_SCTP RDS TIPC ATM CAN BT WLAN WIRELESS RFKILL HAMRADIO NFC WIMAX
+          PPP SLIP ISDN IRDA NET_VENDOR_MELLANOX IP_MROUTE MPLS
+          NET_SCH_CAKE NET_SCH_FQ_PIE NET_SCH_PIE NET_SCH_SFQ NET_SCH_NETEM NET_SCH_RED
+          NF_CONNTRACK_FTP NF_NAT_FTP NF_CONNTRACK_IRC NF_CONNTRACK_SIP
+          VIRTUALIZATION KVM KVM_INTEL KVM_AMD XEN HYPERV VBOXGUEST VMWARE_PVSCSI
+          VHOST_MENU VHOST_NET VHOST_SCSI VHOST_VSOCK VSOCKETS VFIO IOMMU_SUPPORT
+          VMXNET3 ENA_ETHERNET GVE XEN_NETDEV_FRONTEND XEN_BLKDEV_FRONTEND
+          E1000 E1000E IGB IGBVF IGC IXGBE IXGBEVF R8169 TULIP BNX2 TG3
+          SCSI_MPT3SAS SCSI_HPSA MEGARAID_SAS SCSI_LOWLEVEL_PCMCIA SCSI_DH
+          NVME_CORE BLK_DEV_NVME NVME_TARGET BLK_DEV_RAM MD BLK_DEV_DM
+          BTRFS_FS XFS_FS F2FS_FS NTFS3_FS EXFAT_FS JFS_FS REISERFS_FS OCFS2_FS GFS2_FS
+          UDF_FS HFS_FS HFSPLUS_FS ECRYPT_FS NILFS2_FS QUOTA DAX NVDIMM_BLK LIBNVDIMM
+          DRM FB FRAMEBUFFER_CONSOLE SYSFB_SIMPLEFB SOUND SND MEDIA_SUPPORT RC_CORE
+          USB_SUPPORT HID_SUPPORT I2C_HID MMC FIREWIRE PCMCIA TYPEC THUNDERBOLT
+          INFINIBAND RDMA_RXE COMEDI INDUSTRIALIO IIO GPU_SUPPORT INPUT_JOYSTICK
+          INPUT_MOUSE INPUT_TABLET INPUT_TOUCHSCREEN PARPORT PRINTER GAMEPORT
+          X86_AMD_PSTATE X86_INTEL_PSTATE CPU_FREQ CPU_IDLE POWER_SUPPLY HWMON
+          CRYPTO_DEV_CCP CRYPTO_DEV_CCP_DD STAGING MTD DAMON KSM ZSWAP
+          DEBUG_INFO DEBUG_INFO_BTF FTRACE FUNCTION_TRACER KPROBES BPF_EVENTS
+          KGDB KASAN UBSAN KCSAN KCOV PROFILING SAMPLES KUNIT NUMA
+          X86_5LEVEL LOCALVERSION_AUTO WERROR MODULE_SIG_ALL'
+          # No physical NIC drivers. Virtio lives outside the Ethernet vendor groups.
+          for k in $(sed -n 's/^CONFIG_\(NET_VENDOR_[A-Z0-9_]*\)=.*/\1/p' .config); do off="$off $k"; done
+          on='64BIT X86_64 GENERIC_CPU SMP HYPERVISOR_GUEST KVM_GUEST PARAVIRT
+          PCI PCI_MSI ACPI PNP ACPI_BUTTON ACPI_PROCESSOR VIRTIO VIRTIO_MENU
+          VIRTIO_PCI VIRTIO_PCI_LEGACY VIRTIO_NET VIRTIO_CONSOLE VIRTIO_BALLOON
+          VIRTIO_BLK HW_RANDOM HW_RANDOM_VIRTIO VIRTIO_INPUT VIRTIO_MMIO
+          SCSI SCSI_LOWLEVEL SCSI_VIRTIO BLK_DEV_SD ATA ATA_PIIX SATA_AHCI
+          BLOCK PARTITION_ADVANCED MSDOS_PARTITION EFI_PARTITION BLK_DEV_LOOP
+          EXT4_FS EXT4_FS_POSIX_ACL EXT4_FS_SECURITY FS_POSIX_ACL
+          TMPFS TMPFS_POSIX_ACL TMPFS_XATTR PROC_FS PROC_SYSCTL SYSFS CONFIGFS_FS
+          DEVTMPFS DEVTMPFS_MOUNT UNIX98_PTYS BLK_DEV_INITRD RD_GZIP RD_XZ RD_ZSTD
+          SWAP ZRAM ZSMALLOC LRU_GEN LRU_GEN_ENABLED PSI BLK_DEV_BSG
+          VT VT_CONSOLE VGA_CONSOLE DUMMY_CONSOLE TTY INPUT INPUT_KEYBOARD
+          KEYBOARD_ATKBD SERIO SERIO_I8042 SERIAL_8250 SERIAL_8250_CONSOLE
+          MODULES MODULE_UNLOAD KALLSYMS IKCONFIG IKCONFIG_PROC DEBUG_INFO_NONE
+          MULTIUSER FILE_LOCKING POSIX_MQUEUE SYSVIPC BINFMT_ELF BINFMT_SCRIPT
+          CGROUPS MEMCG CGROUP_SCHED CGROUP_PIDS CGROUP_BPF BLK_CGROUP CPUSETS
+          NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS FHANDLE INOTIFY_USER
+          FANOTIFY SIGNALFD TIMERFD EPOLL EVENTFD SECCOMP SECCOMP_FILTER KEYS
+          SECURITY SECURITY_NETWORK SECURITY_APPARMOR SECURITY_APPARMOR_BOOTPARAM
+          SECURITY_LANDLOCK AUDIT AUDITSYSCALL BPF BPF_SYSCALL BPF_JIT BPF_LSM
+          HARDENED_USERCOPY RANDOMIZE_BASE STACKPROTECTOR_STRONG CPU_MITIGATIONS
+          NET UNIX PACKET INET SYN_COOKIES IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES
+          INET_DIAG INET_TCP_DIAG INET_UDP_DIAG UNIX_DIAG PACKET_DIAG
+          NETDEVICES NET_CORE TUN WIREGUARD XFRM_USER IP_PNP IP_PNP_DHCP
+          NETFILTER NETFILTER_ADVANCED NF_CONNTRACK NF_NAT NF_TABLES NF_TABLES_IPV4
+          NFT_CT NFT_NAT NFT_REJECT NFT_REJECT_IPV4 NFT_LIMIT NFT_LOG NFT_COMPAT
+          NFT_REDIR NFT_MASQ NETFILTER_XTABLES NETFILTER_XTABLES_LEGACY IP_NF_IPTABLES
+          IP_NF_IPTABLES_LEGACY IP_NF_FILTER IP_NF_NAT IP_NF_MANGLE IP_NF_TARGET_REJECT
+          NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_STATE NETFILTER_XT_TARGET_MASQUERADE
+          TCP_CONG_ADVANCED TCP_CONG_CUBIC TCP_CONG_BBR DEFAULT_BBR NET_SCHED
+          NET_SCH_FQ NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ NET_SCH_INGRESS
+          CRYPTO_USER_API CRYPTO_AES_NI_INTEL'
+          args=()
+          for k in $off; do args+=(--disable "$k"); done
+          for k in $on; do args+=(--enable "$k"); done
+          scripts/config "${args[@]}" --set-val NR_CPUS 4 --set-str LOCALVERSION '' \
+            --set-str LSM 'landlock,lockdown,yama,integrity,apparmor,bpf'
+          make olddefconfig
+          cp .config "../results/config-$VER$LOCALVERSION"
+          make -s kernelrelease | tee ../results/kernelrelease.txt
+          grep -Fx "$VER$LOCALVERSION" ../results/kernelrelease.txt
+          # These are hard requirements, even if Kconfig silently discarded something.
+          missing=0
+          for key in X86_64 KVM_GUEST PCI VIRTIO_PCI VIRTIO_BLK VIRTIO_NET EXT4_FS \
+            MSDOS_PARTITION BLK_DEV_INITRD RD_ZSTD DEVTMPFS TMPFS PROC_FS SYSFS \
+            SERIAL_8250_CONSOLE VGA_CONSOLE KEYBOARD_ATKBD TUN WIREGUARD \
+            INET_DIAG INET_TCP_DIAG INET_UDP_DIAG NF_TABLES SECCOMP CGROUPS \
+            NET_SCH_FQ TCP_CONG_BBR DEFAULT_BBR DEFAULT_FQ SECURITY_APPARMOR; do
+            grep -qx "CONFIG_$key=y" .config || { echo "::error::Missing $key"; missing=1; }
+          done
+          for opt in '# CONFIG_IPV6 is not set' 'CONFIG_DEFAULT_TCP_CONG="bbr"' 'CONFIG_DEFAULT_NET_SCH="fq"'; do
+            grep -Fqx "$opt" .config || { echo "::error::Missing $opt"; missing=1; }
+          done
+          test "$missing" = 0
+          make -s savedefconfig
+          cp defconfig ../results/vps4_defconfig
+          grep -c '=y$' .config
+
+      - name: Compile and package for Debian
+        run: |
+          set -euo pipefail
+          cd src
+          export KDEB_PKGVERSION="$VER-1+vps4.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          export KBUILD_BUILD_VERSION=1
+          make -s -j"$(nproc)"
+          make -s -j"$(nproc)" bindeb-pkg KDEB_COMPRESS=xz
+          cd ..
+          image=$(find . -maxdepth 1 -name "linux-image-$VER$LOCALVERSION*amd64.deb" ! -name '*dbg*' -print -quit)
+          test -s "$image"
+          dpkg-deb -f "$image" Package Version Architecture Installed-Size | tee -a results/build.txt
+          test "$(dpkg-deb -f "$image" Architecture)" = amd64
+          test "$(dpkg-deb -f "$image" Package)" = "linux-image-$VER$LOCALVERSION"
+          dpkg-deb -x "$image" extracted
+          cmp "results/config-$VER$LOCALVERSION" "extracted/boot/config-$VER$LOCALVERSION"
+          test -s "extracted/boot/vmlinuz-$VER$LOCALVERSION"
+          mv "$image" results/
+          mv linux-headers-"$VER$LOCALVERSION"*_amd64.deb results/
+
+      - name: Boot the packaged kernel on one CPU with 512 MiB
+        run: |
+          set -euo pipefail
+          mkdir -p root/{dev,proc,sys,bin,tmp,etc}
+          cp "$(command -v busybox)" root/bin/busybox
+          cat > root/init <<'END'
+          #!/bin/busybox sh
+          export PATH=/bin
+          set -e
+          /bin/busybox mount -t proc proc /proc
+          /bin/busybox --install -s /bin
+          mount -t sysfs sysfs /sys
+          uname -a
+          cat /proc/cmdline
+          grep '^MemTotal:' /proc/meminfo
+          grep ' / ext4 ' /proc/mounts
+          test -b /dev/vda
+          test -d /sys/class/net/eth0
+          test -c /dev/net/tun
+          test ! -e /proc/net/if_inet6
+          test ! -e /proc/sys/net/ipv6
+          test "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" = bbr
+          test "$(cat /proc/sys/net/core/default_qdisc)" = fq
+          ip link set lo up
+          ip link set eth0 up
+          ip addr add 192.0.2.15/24 dev eth0
+          ip -4 addr show dev eth0
+          /probe
+          echo VPS4_BOOT_TEST_OK
+          sync
+          poweroff -f
+          END
+          chmod 755 root/init
+          cat > probe.c <<'END'
+          #include <net/if.h>
+          #include <netinet/in.h>
+          #include <netinet/tcp.h>
+          #include <linux/rtnetlink.h>
+          #include <linux/pkt_sched.h>
+          #include <sys/socket.h>
+          #include <errno.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <unistd.h>
+          #include <assert.h>
+          int main(void) {
+              setbuf(stdout,NULL);
+              alarm(12);
+              assert(socket(AF_INET6,SOCK_STREAM,0)<0 && errno==EAFNOSUPPORT);
+              puts("PASS IPv6 socket not supported");
+              int fd=socket(AF_INET,SOCK_STREAM,0);
+              assert(fd>=0);
+              char cc[32]={0};
+              socklen_t len=sizeof(cc);
+              assert(getsockopt(fd,IPPROTO_TCP,TCP_CONGESTION,cc,&len)==0);
+              assert(strcmp(cc,"bbr")==0);
+              struct sockaddr_in s={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+              assert(bind(fd,(void*)&s,sizeof(s))==0 && listen(fd,1)==0);
+              len=sizeof(s);
+              assert(getsockname(fd,(void*)&s,&len)==0);
+              int client=socket(AF_INET,SOCK_STREAM,0);
+              assert(connect(client,(void*)&s,sizeof(s))==0);
+              int peer=accept(fd,NULL,NULL);
+              char buf[16384];
+              assert(write(client,"v4",2)==2 && read(peer,buf,2)==2 && !memcmp(buf,"v4",2));
+              puts("PASS IPv4 loopback and TCP_CONGESTION=bbr");
+              int net=socket(AF_NETLINK,SOCK_RAW,NETLINK_ROUTE);
+              assert(net>=0);
+              struct {struct nlmsghdr h; struct tcmsg t;} req={0};
+              req.h.nlmsg_len=NLMSG_LENGTH(sizeof(req.t));
+              req.h.nlmsg_type=RTM_GETQDISC;
+              req.h.nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP;
+              struct sockaddr_nl dst={.nl_family=AF_NETLINK};
+              assert(sendto(net,&req,req.h.nlmsg_len,0,(void*)&dst,sizeof(dst))>0);
+              unsigned idx=if_nametoindex("eth0");
+              assert(idx>0);
+              for (;;) {
+                  int n=recv(net,buf,sizeof(buf),0);
+                  assert(n>0);
+                  for(struct nlmsghdr *h=(void*)buf; NLMSG_OK(h,n); h=NLMSG_NEXT(h,n)){
+                      if(h->nlmsg_type==NLMSG_DONE || h->nlmsg_type==NLMSG_ERROR) return 3;
+                      if(h->nlmsg_type!=RTM_NEWQDISC) continue;
+                      struct tcmsg *t=NLMSG_DATA(h);
+                      if(t->tcm_ifindex!=(int)idx) continue;
+                      int m=TCA_PAYLOAD(h);
+                      for(struct rtattr *a=TCA_RTA(t); RTA_OK(a,m); a=RTA_NEXT(a,m)){
+                          if(a->rta_type!=TCA_KIND) continue;
+                          printf("eth0 qdisc=%s\n",(char*)RTA_DATA(a));
+                          if(!strcmp(RTA_DATA(a),"fq")) {puts("PASS virtio eth0 fq"); return 0;}
+                      }
+                  }
+              }
+          }
+          END
+          gcc -static -Os -o root/probe probe.c
+          truncate -s 96M disk.raw
+          mkfs.ext4 -q -F -d root disk.raw
+          timeout 150s qemu-system-x86_64 -machine pc,accel=tcg -cpu IvyBridge -m 512M -smp 1 \
+            -no-reboot -display none -monitor none -serial stdio \
+            -kernel "extracted/boot/vmlinuz-$VER$LOCALVERSION" \
+            -append 'console=ttyS0 root=/dev/vda rootfstype=ext4 rw rootwait panic=1 init=/init net.ifnames=0' \
+            -drive if=virtio,format=raw,file=disk.raw -netdev user,restrict=on,id=n \
+            -device virtio-net-pci,netdev=n | tee results/boot.log
+          grep -q '^VPS4_BOOT_TEST_OK' results/boot.log
+          grep -Fq "$VER$LOCALVERSION" results/boot.log
+          cp probe.c results/
+          cp root/init results/test-init
+          cd results
+          sha256sum *.deb config-* vps4_defconfig boot.log build.txt kernelrelease.txt input.sha256 probe.c test-init > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat build.txt >> "$GITHUB_STEP_SUMMARY"
+          echo 'Booted the packaged kernel with 512 MiB, IPv4 only, BBR and FQ verified.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Downloadable packages and verification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-6.12.123-vps4-kvm-amd64
+          path: results/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
