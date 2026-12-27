@@ -37,7 +37,11 @@ unset password
 tmp=$(mktemp -d /var/tmp/installnet.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
-fetch() { curl -4fsSL --retry 3 --connect-timeout 15 -o "$2" "$1"; }
+fetch() {
+    printf 'Downloading %s\n' "$1"
+    curl -4fsSL --retry 6 --connect-timeout 15 -o "$2" "$1" ||
+        die "Download failed: $1"
+}
 
 # Import only the upstream detection and partitioning functions.
 commit=2b95e296be3784ad3a4c5150a8ea9878931e4513
@@ -178,6 +182,12 @@ set -e
 k=$(cat /kernel-release)
 [ -f /kernel-installed ] || /usr/lib/post-base-installer.d/99ipv4
 cp /ssh.conf /target/etc/ssh/sshd_config.d/00-ipv4.conf
+# Debian's 50-default.conf otherwise selects fq_codel at boot.
+mkdir -p /target/etc/sysctl.d
+cat > /target/etc/sysctl.d/99-vps4.conf <<'SYSCTL'
+net.ipv4.tcp_congestion_control = bbr
+net.core.default_qdisc = fq
+SYSCTL
 in-target systemctl enable ssh
 in-target update-grub
 set -- /target/boot/vmlinuz-*
