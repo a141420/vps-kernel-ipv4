@@ -1,0 +1,252 @@
+name: Debian 13 integration
+run-name: Debian 13 / GRUB, initramfs, systemd and IPv4 SSH
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful KVM IPv4 kernel run ID on main
+        required: true
+        default: '52070887246'
+        type: string
+permissions:
+  actions: read
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      KREL: 6.12.123-vps4-kvm
+      RUN_ID: ${{ inputs.build_run_id }}
+      LC_ALL: C
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the source run and download its immutable package bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          mkdir -p evidence packages
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/runs/$RUN_ID" > run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.path==".github/workflows/vps4.yml" and
+            .event=="workflow_dispatch" and .head_branch=="main" and .head_repository.full_name==$repo and
+            .conclusion=="success" and .status=="completed"' run.json
+          jq '{html_url,head_sha,run_number,run_attempt,conclusion}' run.json > evidence/source.json
+          gh api "$api/runs/$RUN_ID/artifacts" | jq -e --arg name "linux-$KREL-amd64" \
+            '[.artifacts[]|select(.name==$name and .expired==false)]|if length==1 then .[0] else error("missing or ambiguous artifact") end' > artifact.json
+          jq '{id,name,digest}' artifact.json > evidence/artifact.json
+          digest=$(jq -er '.digest|ltrimstr("sha256:")' artifact.json)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          gh api "$api/artifacts/$(jq -er .id artifact.json)/zip" > packages.zip
+          echo "$digest  packages.zip" | sha256sum -c -
+          unzip -q packages.zip -d packages
+          cd packages
+          sha256sum -c SHA256SUMS
+          sha256sum linux-image-*.deb > ../evidence/image.sha256
+          test "$(dpkg-deb -f linux-image-*.deb Package)" = "linux-image-$KREL"
+          test "$(dpkg-deb -f linux-image-*.deb Architecture)" = amd64
+
+      - name: Prepare Debian 13 tools and generic Go listener test
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-common xorriso mtools parted qemu-system-x86 e2fsprogs openssh-client
+          docker pull debian:13-slim
+          docker image inspect --format '{{index .RepoDigests 0}}' debian:13-slim > evidence/debian-image.txt
+          cat > evidence/listen.go <<'GO'
+          package main
+          import ("net"; "fmt"; "time")
+          func must(err error) { if err != nil { panic(err) } }
+          func main() {
+            l,e := net.Listen("tcp",":0"); must(e); defer l.Close()
+            port := l.Addr().(*net.TCPAddr).Port
+            c,e := net.DialTimeout("tcp4",fmt.Sprintf("127.0.0.1:%d",port),3*time.Second); must(e); defer c.Close()
+            p,e := l.Accept(); must(e); defer p.Close()
+            b := make([]byte,1)
+            _,e = c.Write([]byte{42}); must(e)
+            _,e = p.Read(b); must(e); if b[0] != 42 {panic("TCP")}
+            fmt.Println("PASS Go TCP wildcard",l.Addr())
+            u,e := net.ListenPacket("udp",":0"); must(e); defer u.Close()
+            port = u.LocalAddr().(*net.UDPAddr).Port
+            d,e := net.Dial("udp4",fmt.Sprintf("127.0.0.1:%d",port)); must(e); defer d.Close()
+            _,e = d.Write([]byte{43}); must(e)
+            must(u.SetReadDeadline(time.Now().Add(3*time.Second)))
+            _,_,e = u.ReadFrom(b); must(e); if b[0] != 43 {panic("UDP")}
+            fmt.Println("PASS Go UDP wildcard",u.LocalAddr())
+            v6,e := net.Listen("tcp6","[::1]:0")
+            if e == nil {v6.Close();panic("IPv6 unexpectedly active")}
+            fmt.Println("PASS Go tcp6 unavailable")
+          }
+          GO
+          CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o packages/ipv4-go evidence/listen.go
+
+      - name: Install the image in a clean disposable Debian filesystem
+        run: |
+          set -euo pipefail
+          docker run --name vps4-guest -i -v "$PWD/packages:/input:ro" -e KREL debian:13-slim bash -se <<'DEB' | tee evidence/install.log
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+          chmod +x /usr/sbin/policy-rc.d
+          apt-get -o Acquire::Retries=4 update -qq
+          apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
+            systemd-sysv udev dbus initramfs-tools linux-base kmod busybox zstd e2fsprogs \
+            ifupdown iproute2 nftables iptables openssh-server procps util-linux iputils-ping
+          printf 'auto lo\niface lo inet loopback\nauto eth0\niface eth0 inet static\n address 10.0.2.15/24\n gateway 10.0.2.2\n' > /etc/network/interfaces
+          printf '/dev/vda5 / ext4 defaults 0 1\n/dev/vda1 none swap sw 0 0\n' > /etc/fstab
+          printf 'MODULES=most\nCOMPRESS=zstd\n' > /etc/initramfs-tools/conf.d/vps4
+          echo RESUME=none > /etc/initramfs-tools/conf.d/resume
+          echo cirrus >> /etc/initramfs-tools/modules
+          printf 'tcp_bbr\nsch_fq\n' > /etc/modules-load.d/local-bbr-fq.conf
+          printf 'net.ipv6.conf.eth0.disable_ipv6 = 1\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' > /etc/sysctl.d/99-local-eth0-bbr.conf
+          dpkg -i /input/linux-image-*.deb
+          dpkg-query -W "linux-image-$KREL" systemd initramfs-tools openssh-server
+          test -s "/boot/vmlinuz-$KREL"
+          test -s "/boot/initrd.img-$KREL"
+          cmp "/boot/config-$KREL" "/input/config-$KREL"
+          ls -l /boot
+          lsinitramfs "/boot/initrd.img-$KREL" | grep -x init
+          install -m 755 /input/ipv4-go /usr/local/bin/ipv4-go
+          echo vps4-test > /etc/hostname
+          printf '127.0.0.1 localhost\n127.0.1.1 vps4-test\n' > /etc/hosts
+          printf 'PasswordAuthentication no\nPermitRootLogin no\n' > /etc/ssh/sshd_config.d/01-test.conf
+          ssh-keygen -A
+          systemctl enable ssh.service networking.service
+          systemctl disable nftables.service || true
+          rm -f /usr/sbin/policy-rc.d
+          apt-get clean
+          DEB
+          mkdir fs
+          docker export vps4-guest | sudo tar -xpf - --numeric-owner -C fs
+          sudo mkdir -p fs/{dev,sys,proc,run,tmp,etc/systemd/system/multi-user.target.wants}
+          sudo chmod 1777 fs/tmp
+          sudo rm -f fs/.dockerenv
+          sudo cp "fs/boot/config-$KREL" evidence/installed.config
+          sudo du -h fs/boot/* | tee evidence/installed-files.txt
+
+      - name: Assemble a DOS partitioned VirtIO disk and a GRUB boot CD
+        run: |
+          set -euo pipefail
+          cat > evidence/check.sh <<'SH'
+          #!/bin/bash
+          exec >/dev/ttyS0 2>&1
+          set -euo pipefail
+          trap 'echo "TEST FAILED at line $LINENO"; systemctl --failed --no-pager; journalctl -b -p warning --no-pager | tail -90; systemctl --no-block poweroff' ERR
+          cat /etc/debian_version
+          uname -r
+          cat /proc/cmdline
+          systemctl --version | head -1
+          test "$(uname -r)" = "$(cat /etc/test-krel)"
+          test "$(findmnt -n -o SOURCE /)" = /dev/vda5
+          test "$(findmnt -n -o FSTYPE /)" = ext4
+          grep '/dev/vda1' /proc/swaps
+          grep -E 'MemTotal|MemAvailable|SwapTotal' /proc/meminfo
+          test "$(getconf _NPROCESSORS_ONLN)" = 1
+          test -c /dev/net/tun
+          test ! -e /proc/net/if_inet6
+          test ! -e /proc/sys/net/ipv6
+          grep -Fqx '# CONFIG_IPV6 is not set' "/boot/config-$(uname -r)"
+          test "$(sysctl -n net.ipv4.tcp_congestion_control)" = bbr
+          test "$(sysctl -n net.core.default_qdisc)" = fq
+          tc qdisc show dev eth0 | grep -E '^qdisc fq '
+          ip -4 -br addr
+          ip -4 route show default | grep -F 'via 10.0.2.2 dev eth0'
+          systemctl is-active networking.service
+          systemctl is-active ssh.service
+          ss -lnt4 | grep ':22 '
+          echo 'PASS Debian 13, logical root, swap, systemd, sshd, IPv4, BBR and FQ'
+          ip tuntap add dev testtun mode tun
+          ip link set testtun up
+          ip link show dev testtun
+          ip link add testwg type wireguard
+          ip link show dev testwg
+          nft add table ip vps4
+          nft 'add chain ip vps4 input { type filter hook input priority 0; policy accept; }'
+          nft add rule ip vps4 input tcp dport 22 counter accept
+          nft list table ip vps4
+          iptables -t filter -S
+          echo 'PASS TUN, WireGuard interface and IPv4 filtering'
+          /usr/local/bin/ipv4-go
+          systemctl --failed --no-pager
+          journalctl -b -p warning --no-pager | tail -60
+          echo 'VPS4_DEBIAN_TEST_OK'
+          sleep 15
+          systemctl --no-block poweroff
+          SH
+          sudo install -m755 evidence/check.sh fs/usr/local/bin/vps4-test
+          echo "$KREL" | sudo tee fs/etc/test-krel
+          sudo tee fs/etc/systemd/system/vps4-test.service <<'UNIT'
+          [Unit]
+          Description=Verify packaged VPS kernel
+          Wants=networking.service ssh.service
+          After=networking.service ssh.service systemd-sysctl.service systemd-modules-load.service
+          [Service]
+          Type=oneshot
+          TimeoutStartSec=180
+          ExecStart=/usr/local/bin/vps4-test
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          sudo ln -s ../vps4-test.service fs/etc/systemd/system/multi-user.target.wants/vps4-test.service
+          truncate -s 3072M disk.raw
+          parted -s disk.raw mklabel msdos mkpart primary linux-swap 1MiB 513MiB \
+            mkpart extended 513MiB 100% mkpart logical ext4 514MiB 100%
+          parted -s disk.raw unit s print | tee evidence/disk-layout.txt
+          truncate -s 512M swap.raw
+          mkswap swap.raw
+          dd if=swap.raw of=disk.raw bs=1M seek=1 count=1 conv=notrunc status=none
+          sudo mkfs.ext4 -q -F -E offset=538968064 -b 4096 -d fs disk.raw 654848
+          mkdir -p cd/boot/grub
+          cat > cd/boot/grub/grub.cfg <<GRUB
+          serial --unit=0 --speed=115200
+          terminal_output serial
+          insmod part_msdos
+          insmod ext2
+          search --no-floppy --file --set=root /boot/vmlinuz-$KREL
+          echo "Loading $KREL from the logical partition"
+          linux /boot/vmlinuz-$KREL root=/dev/vda5 rootfstype=ext4 ro console=tty0 console=ttyS0,115200 net.ifnames=0 biosdevname=0 panic=1
+          initrd /boot/initrd.img-$KREL
+          boot
+          GRUB
+          cp cd/boot/grub/grub.cfg evidence/
+          grub-mkrescue -o boot.iso cd
+
+      - name: Boot Debian and verify the IPv4 OpenSSH handshake from the runner
+        run: |
+          set -euo pipefail
+          timeout 330s qemu-system-x86_64 -machine pc,accel=tcg -cpu IvyBridge -m 512M -smp 1 \
+            -display none -vga cirrus -monitor none -serial file:evidence/debian-boot.log -no-reboot \
+            -cdrom boot.iso -boot order=d -drive if=virtio,format=raw,file=disk.raw \
+            -netdev user,restrict=on,ipv6=off,id=n,hostfwd=tcp:127.0.0.1:22022-:22 \
+            -device virtio-net-pci,netdev=n -device virtio-balloon-pci &
+          vm=$!
+          trap 'tail -150 evidence/debian-boot.log || true' EXIT
+          for i in $(seq 1 110); do
+            if ! kill -0 "$vm" 2>/dev/null; then break; fi
+            if grep -q 'VPS4_DEBIAN_TEST_OK' evidence/debian-boot.log 2>/dev/null; then
+              ssh-keyscan -4 -T 6 -p 22022 -t ed25519 127.0.0.1 > host.pub 2> evidence/ssh-banner.txt || true
+              if grep -q ' ssh-ed25519 ' host.pub; then
+                echo 'PASS OpenSSH Ed25519 host key over IPv4 on VirtIO' | tee -a evidence/ssh-banner.txt
+                break
+              fi
+            fi
+            sleep 2
+          done
+          wait "$vm"
+          grep -q VPS4_DEBIAN_TEST_OK evidence/debian-boot.log
+          grep -q 'PASS OpenSSH' evidence/ssh-banner.txt
+          grep -aE 'PASS |VPS4_DEBIAN_TEST_OK' evidence/debian-boot.log evidence/ssh-banner.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          cd evidence
+          sha256sum ./* > SHA256SUMS
+
+      - name: Save installation and boot evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: debian13-integration
+          path: evidence/
+          retention-days: 30
